@@ -47,6 +47,11 @@ select timestamp, event, properties.$session_id as session,
        properties.$browser as browser, properties.$os as os,
        properties.step as step, properties.date_selected as date_selected,
        properties.message as message, properties.error_text as error_text,
+       properties.box_event as box_event, properties.field as field,
+       properties.field_complete as field_complete, properties.card_brand as card_brand,
+       properties.method as method, properties.methods_shown as methods_shown,
+       properties.code as code, properties.apple_pay as apple_pay, properties.in_app as in_app,
+       properties.box_trail as box_trail, properties.seconds_on_page as seconds_on_page,
        properties.utm_campaign as campaign
 from events
 where timestamp >= now() - interval 10 minute
@@ -62,6 +67,42 @@ Datadog each time:
 - Errors: RUM events, query `@application.id:55364136-7be2-4ee8-a7be-0245d6e010f4 @type:error`, last 10 minutes (drop robot sessions).
 - Robot check fis-u7i-n8u: if the latest run failed, report it at once.
 
+## Card entry and wallet signals (the payment box is private, so this is how you know what the buyer did inside it)
+
+The card numbers themselves are never recorded and are blanked in recordings. Instead the payment box reports what happened, as PostHog event `lla_pay_box` with property `box_event`. Read these and say them in plain words:
+
+| What the buyer did | `lla_pay_box` with `box_event` = | Other properties |
+|---|---|---|
+| Payment box loaded | `onReady` | |
+| Which ways to pay were offered | `onAvailablePaymentMethodsChange` | `methods_shown` (for example `card,applepay,googlepay`) |
+| Chose card, Apple Pay or Google Pay | `onSwitchMethod` | `method` = `card` / `applepay` / `googlepay` |
+| Typed a full, valid card number | `onChange` | `field` = `card number`, `field_complete` = true, `card_brand` (visa, mastercard...) |
+| Typed a valid expiry date | `onChange` | `field` = `expiry`, `field_complete` = true |
+| Typed a valid security code | `onChange` | `field` = `cvc`, `field_complete` = true |
+| Pressed the Pay button with a card | `onClickConfirmButton` or `onSubmit` | `method` = `card` |
+| Pressed the Apple Pay button | `onApplePayButtonClick` | |
+| Apple Pay sheet opened correctly | `onApplePayValidateSuccess` | |
+| Pressed the Google Pay button | `onGooglePayButtonClick` | |
+| Closed the Apple Pay / Google Pay sheet without paying | `onCancel` | |
+| Payment went through | `onSuccess` (and event `lla_pay_success`) | |
+
+Problems inside the box:
+
+| What went wrong | Event | Properties |
+|---|---|---|
+| Card number, expiry or security code typed wrong | `lla_pay_field_error` | `field`, `code` (`invalid`, `expired`), `error_text` |
+| The box reported a failure | `lla_pay_box_error` | `box_event` (for example `onError`), `code`, `error_text` |
+| Bank or card declined the payment | `lla_pay_error` | `code`, `message`, `attempt` |
+| Card form never appeared after 20 seconds | `lla_pay_form_not_ready` | `status_text` |
+
+Also on every payment-page event:
+- `apple_pay`: `yes` = this phone can pay with Apple Pay, `api_present` = Apple Pay exists but no card set up, `no` = not available, `blocked`.
+- `in_app`: `meta_app` = the buyer is inside the Facebook or Instagram app, `browser` = normal browser.
+
+When a buyer leaves the payment page, event `lla_pay_left_checkout` carries the whole story in one row: `form_ready`, `card_field_tapped`, `pay_pressed`, `pay_errors`, `paid`, `paypal_pressed`, `pay_tab`, `seconds_on_page`, `last_message`, `dead_end`, and `box_trail` (every step inside the payment box in order). Use `box_trail` to write the summary, for example: "typed full Visa number, expiry and code, pressed Pay, bank declined, left after 2 minutes".
+
+A buyer who completed all three card fields (`card number`, `expiry`, `cvc` all `field_complete` = true) and did not pay within 3 minutes is URGENT: report it as "ENTERED FULL CARD, DID NOT PAY". Same for a buyer who pressed Apple Pay or Google Pay and then `onCancel`: "OPENED APPLE PAY / GOOGLE PAY, CANCELLED".
+
 ## How to write each message (plain English, short, no jargon)
 
 One message per buyer event, most important first. Format:
@@ -71,6 +112,8 @@ One message per buyer event, most important first. Format:
 Examples:
 - `23:41 | PAID | Dallas, iPhone, Safari | came from: Facebook ad | watch: https://us.posthog.com/project/819927/replay/...`
 - `23:44 | Opened the enroll form, chose Jan 20, left on the date screen after 40 seconds | Miami, Android, Chrome | watch: ...`
+- `23:45 | ENTERED FULL CARD (Visa), DID NOT PAY, on page 3 minutes | Denver, Android, Chrome | watch: ...`
+- `23:46 | OPENED APPLE PAY, CANCELLED | Austin, iPhone, inside Instagram app | watch: ...`
 - `23:47 | PAYMENT FAILED: "<exact message the buyer saw>" | Boston, iPhone | watch: ...`
 - `23:50 | SITE BUG: <error text> on <page> | 3 visitors affected | watch: ...`
 
